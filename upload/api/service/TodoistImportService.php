@@ -16,10 +16,17 @@ final class TodoistImportService
     ) {
     }
 
-    public function processJob(string $jobPublicId, ?string $leaseToken = null): void
+    public function processJob(string $jobPublicId, int $organizationId, ?string $leaseToken = null): void
     {
+        $this->repo->setOrganizationId($organizationId);
         $job = $this->repo->getJob($jobPublicId);
-        if (!$job) return;
+        if (!$job || (int)($job['organization_id'] ?? 0) !== $organizationId) throw new RuntimeException('TODOIST_JOB_NOT_FOUND');
+        if (in_array((string)($job['status'] ?? ''), ['pausing', 'cancelling'], true)) {
+            $next = (string)$job['status'] === 'pausing' ? 'paused' : 'cancelled';
+            $this->repo->updateJobStatus($jobPublicId, $next, $leaseToken);
+            $this->repo->addLog((int)$job['id'], 'info', $next, $next === 'paused' ? 'Todoist migration paused at a safe checkpoint.' : 'Todoist migration cancelled before the next batch.');
+            return;
+        }
         $connection = $this->repo->getConnectionById((int)$job['connection_id']);
         if (!$connection) throw new RuntimeException('TODOIST_CONNECTION_NOT_FOUND');
         $token = EncryptionService::decrypt((string)($connection['access_token_encrypted'] ?? ''));
@@ -58,9 +65,10 @@ final class TodoistImportService
                 if ($after === '') throw new RuntimeException('TODOIST_CRAWL_CHECKPOINT_FAILED');
                 $this->repo->updateCursor($jobPublicId, json_encode(['phase' => 'crawl', 'after_project_id' => $after, 'tasks_total' => (int)($crawl['tasks_total'] ?? $alreadyCrawledTasks)], JSON_UNESCAPED_UNICODE), $leaseToken);
                 $this->repo->updateProgress($jobPublicId, 'crawl_checkpoint', min(95, (float)($crawl['projects'] ?? 0)), $crawl, $leaseToken);
-                // requestStatus intentionally performs the state transition without
-                // the lease assertion; the worker releases the current lease next.
-                if (!$this->repo->requestStatus($jobPublicId, 'queued')) throw new RuntimeException('TODOIST_CRAWL_REQUEUE_FAILED');
+                // Release the worker lease in the same compare-and-set that
+                // requeues this checkpoint, so the next worker cannot take it
+                // until the current batch has durably stopped.
+                if ($leaseToken === null || !$this->repo->requeueWithLease($jobPublicId, $leaseToken, 'running')) throw new RuntimeException('TODOIST_CRAWL_REQUEUE_FAILED');
                 return;
             }
             if (($job['mode'] ?? 'import') !== 'dry_run') {
@@ -75,7 +83,8 @@ final class TodoistImportService
             return;
         }
 
-        $actor = $this->repo->actor((int)$job['created_by_user_id']);
+        $actor = $this->repo->actor((int)$job['created_by_user_id'], $organizationId);
+        if ($actor === null) throw new RuntimeException('TODOIST_JOB_OWNER_MEMBERSHIP_REVOKED');
         $total = max(1, $this->repo->itemCount((int)$job['id']));
         $counts = $this->repo->itemCounts((int)$job['id']);
         $done = (int)($counts['imported'] ?? 0) + (int)($counts['updated'] ?? 0) + (int)($counts['skipped'] ?? 0) + (int)($counts['failed'] ?? 0);
@@ -87,6 +96,10 @@ final class TodoistImportService
         while (($items = $this->repo->importItemsBatch((int)$job['id'], $priority, $lastId, 100)) !== []) {
             foreach ($items as $item) {
                 if ($leaseToken !== null && !$this->repo->heartbeat($jobPublicId, $leaseToken)) throw new RuntimeException('TODOIST_JOB_LEASE_LOST');
+                // Membership can be revoked while a long import is running. Revalidate
+                // immediately before every operation that can write target CRM data.
+                $actor = $this->repo->actor((int)$job['created_by_user_id'], $organizationId);
+                if ($actor === null) throw new RuntimeException('TODOIST_JOB_OWNER_MEMBERSHIP_REVOKED');
                 $current = $this->repo->getJob($jobPublicId);
                 $status = (string)($current['status'] ?? '');
                 if (in_array($status, ['pausing', 'paused', 'cancelling', 'cancelled'], true)) {
@@ -121,7 +134,7 @@ final class TodoistImportService
                     $result = match ($type) {
                         'project' => $this->writer->project($job, $payload, $actor),
                         'section' => $this->writer->section($job, $payload, $actor),
-                        'label' => $this->writer->label($job, $payload),
+                        'label' => $this->writer->label($job, $payload, $actor),
                         'task', 'subtask' => $this->writer->task($job, $payload, $actor),
                         'comment' => $this->writer->comment($job, $payload, $actor),
                         'attachment' => $this->writer->attachment($job, $payload, $actor, $token, max(1, (int)($job['target_options']['max_attachment_size_mb'] ?? 20)) * 1024 * 1024),
@@ -212,7 +225,7 @@ final class TodoistImportService
                             $serviceId = match ((string)$item['target_type']) { 'project' => 'service.project', 'task' => 'service.task', 'file' => 'service.file', 'project_module' => 'service.project_module', 'tag' => 'service.tag', 'comment' => 'service.comment', default => '' };
                             if ($serviceId === '') continue;
                             $service = $this->writer->service($serviceId);
-                            $deleted = $item['target_type'] === 'tag' ? $service->delete((string)$item['target_public_id']) : $service->delete((string)$item['target_public_id'], $actor);
+                            $deleted = $service->delete((string)$item['target_public_id'], $actor);
                             if ($deleted !== true) throw new RuntimeException('TODOIST_ROLLBACK_TARGET_NOT_DELETED');
                         }
                         $this->repo->upsertItem((int)$job['id'], (string)$item['source_type'], (string)$item['source_id'], ['status' => 'rolled_back']);

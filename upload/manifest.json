@@ -1,6 +1,6 @@
 {
     "name": "crm.todoist-migration",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "vendor": "crm",
     "author": "Anton Barinov",
     "author_url": "https://github.com/Anton-Barinov",
@@ -10,15 +10,23 @@
     "license": "MIT",
     "category": "migration",
     "dependencies": [],
-    "require_permissions": ["project.manage", "task.manage", "import.manage"],
+    "require_permissions": [
+        "project.manage",
+        "task.manage",
+        "import.manage"
+    ],
     "api_routes": "api/config/routes.php",
     "web_routes": "web/config/routes.php",
     "migrations": "api/migration/",
     "assets": {
-        "js_routes": {"module-todoist-migration": "web/assets/js/todoist-migration.js"},
-        "css": ["web/assets/css/todoist-migration.css"]
+        "js_routes": {
+            "module-todoist-migration": "web/assets/js/todoist-migration.js"
+        },
+        "css": [
+            "web/assets/css/todoist-migration.css"
+        ]
     },
-    "hooks": {},
+    "hooks": [],
     "menu_items": [],
     "service_provider": "Module\\Crm\\TodoistMigration\\TodoistMigrationServiceProvider",
     "config_defaults": {
@@ -31,5 +39,6 @@
         "include_comments_by_default": true,
         "include_attachments_by_default": false,
         "max_tasks_per_job": 0
-    }
+    },
+    "signature": "24d6b69976953085aff84549ee7828dbc40f304d4ec718274ff2b72296bf08ad"
 }

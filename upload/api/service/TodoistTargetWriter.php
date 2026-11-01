@@ -78,15 +78,15 @@ final class TodoistTargetWriter
         return ['target_type' => 'project_module', 'target_public_id' => (string)$created['public_id'], 'state' => 'imported', 'warnings' => []];
     }
 
-    public function label(array $job, array $payload): array
+    public function label(array $job, array $payload, array $actor): array
     {
         $source = (string)($payload['id'] ?? '');
         $map = $this->mapping($job, 'label', $source);
         if ($map && !empty($map['target_public_id'])) return ['target_type' => 'tag', 'target_public_id' => $map['target_public_id'], 'state' => 'skipped', 'warnings' => []];
         $code = 'todoist_' . substr(hash('sha256', (string)$job['connection_id'] . ':' . $source), 0, 24);
-        $created = $this->service('service.tag')->create(['code' => $code, 'title' => $this->title($payload), 'color' => $this->color((string)($payload['color'] ?? '')), 'description' => 'Imported from Todoist label ' . $source]);
+        $created = $this->service('service.tag')->create(['code' => $code, 'title' => $this->title($payload), 'color' => $this->color((string)($payload['color'] ?? '')), 'description' => 'Imported from Todoist label ' . $source], $actor);
         if ($created === 'TAG_CODE_EXISTS') {
-            $list = $this->service('service.tag')->list(['search' => $code, 'limit' => 5]);
+            $list = $this->service('service.tag')->list(['search' => $code, 'limit' => 5], $actor);
             $created = $list['items'][0] ?? null;
         }
         if (!is_array($created) || empty($created['public_id'])) throw new RuntimeException('TODOIST_LABEL_CREATE_FAILED');
@@ -227,12 +227,15 @@ final class TodoistTargetWriter
         if ($rrule === null) return 'Recurring due rule kept in source metadata; no safe RRULE equivalent was detected.';
         $service = $this->service('service.recurring');
         if (!$service->isValidRrule($rrule)) return 'Recurring due rule could not be validated and was kept in source metadata.';
-        $existing = $service->list(['entity_type' => 'task', 'entity_public_id' => $taskPublicId, 'limit' => 10]);
+        $actor = $this->repo->actor((int)($job['created_by_user_id'] ?? 0), (int)($job['organization_id'] ?? 0));
+        if ($actor === null) throw new RuntimeException('TODOIST_JOB_OWNER_MEMBERSHIP_REVOKED');
+        $organizationId = (int)$job['organization_id'];
+        $existing = $service->list(['entity_type' => 'task', 'entity_public_id' => $taskPublicId, 'limit' => 10], (int)$actor['id'], $organizationId);
         $items = is_array($existing) ? (array)($existing['items'] ?? []) : [];
         if ($items !== []) {
-            $service->update((string)$items[0]['public_id'], ['rrule' => $rrule, 'title' => 'Todoist recurrence']);
+            $service->update((string)$items[0]['public_id'], ['rrule' => $rrule, 'title' => 'Todoist recurrence'], (int)$actor['id'], $organizationId);
         } else {
-            $service->create(['title' => 'Todoist recurrence', 'entity_type' => 'task', 'entity_public_id' => $taskPublicId, 'rrule' => $rrule, 'is_active' => 1]);
+            $service->create(['title' => 'Todoist recurrence', 'entity_type' => 'task', 'entity_public_id' => $taskPublicId, 'rrule' => $rrule, 'is_active' => 1], (int)$actor['id'], $organizationId);
         }
         return null;
     }
